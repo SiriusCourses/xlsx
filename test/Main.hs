@@ -26,6 +26,7 @@ import TestXlsx
 
 import Codec.Xlsx
 import Codec.Xlsx.Formatted
+import Codec.Xlsx.Writer.Internal (cleanText)
 
 import AutoFilterTests
 import Common
@@ -85,6 +86,14 @@ main = defaultMain $
         $ absoluteRelationshipsTest toXlsx
     , testCase "toXlsxFast: correct resolving of absolute relationship targets"
         $ absoluteRelationshipsTest toXlsxFast
+    , testGroup "cleanText"
+        [ testCase "keeps tab, line feed and carriage return" $
+            "a\tb\nc\rd" @=? cleanText "a\tb\nc\rd"
+        , testCase "drops the characters XML 1.0 does not allow" $
+            "abc" @=? cleanText "a\x0\x8\xB\xC\xE\x1B\x1F\&b\xFFFE\xFFFF\&c"
+        , testCase "write . read keeps tabs in shared strings" $
+            Just (CellText "a\tbc") @=? sharedStringRoundTrip "a\tb\x1B\&c"
+        ]
     , testGroup "Codec: sheet state visibility"
         [ testGroup "toXlsxEitherFast"
             [ testProperty "pure state == toXlsxEitherFast (fromXlsx (defXlsxWithState state))" $
@@ -127,6 +136,13 @@ floatsParsingTests parser = do
         , ((4,1), def & cellValue ?~ CellDouble 15.0)
         ]
   expectedCells @==? parsedCells
+
+-- | The value of a text cell after writing it (as a shared string) and reading it back
+sharedStringRoundTrip :: Text -> Maybe CellValue
+sharedStringRoundTrip t =
+  toXlsx (fromXlsx testTime xlsx) ^? ixSheet "Sheet1" . ixCell (1, 1) . cellValue . _Just
+  where
+    xlsx = def & atSheet "Sheet1" ?~ (def & cellValueAt (1, 1) ?~ CellText t)
 
 -- Test whether absolute logical item names are correctly mapped to ZIP item names.
 -- absolute_relationships.xlsx contains relationships of worksheet, comment,
