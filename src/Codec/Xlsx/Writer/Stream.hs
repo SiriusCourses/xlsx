@@ -372,9 +372,9 @@ columns = do
 writeWorkSheet :: MonadReader SheetWriteSettings  m => Map Text Int  -> ConduitT Row Event m ()
 writeWorkSheet sharedStrings' = doc (addSmlNamespace "worksheet") $ do
     sheetViews
+    -- CT_Worksheet puts sheetFormatPr after sheetViews and before cols
+    tag (addSmlNamespace "sheetFormatPr") (attr "baseColWidth" "10" <> attr "defaultRowHeight" "16") (pure ())
     columns
-    -- <sheetFormatPr baseColWidth="10" defaultRowHeight="16" x14ac:dyDescent="0.2"/>
-    tag (addSmlNamespace "sheelFormatPr") (attr "baseColWidth" "10" <> attr "defaultRowHeight" "16") (pure ())
     el (addSmlNamespace "sheetData") $ C.awaitForever (mapRow sharedStrings')
 
 mapRow :: MonadReader SheetWriteSettings m => Map Text Int -> Row -> ConduitT Row Event m ()
