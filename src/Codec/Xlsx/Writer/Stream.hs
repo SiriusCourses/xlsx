@@ -4,6 +4,7 @@
 {-# LANGUAGE LambdaCase          #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE RankNTypes          #-}
+{-# LANGUAGE RecordWildCards     #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StrictData          #-}
 {-# LANGUAGE TemplateHaskell     #-}
@@ -11,17 +12,21 @@
 -- | Writes Excel files from a stream, which allows creation of
 --   large Excel files while remaining in constant memory.
 module Codec.Xlsx.Writer.Stream
-  ( writeXlsx
+  ( WorkbookItem(..)
+  , writeXlsx
   , writeXlsxMultipleSheets
   , writeXlsxWithSharedStrings
   , writeXlsxWithConfig
+  , writeXlsxWorkbook
   , SheetWriteSettings(..)
+  , SheetFooter(..)
   , defaultSettings
   , wsSheetView
   , wsZip
   , wsColumnProperties
   , wsRowProperties
   , wsStyles
+  , wsSheetState
   , WriteXlsxConfig
   , defWriteXlsxConfig
   , setWriteSettings
@@ -31,7 +36,8 @@ module Codec.Xlsx.Writer.Stream
   -- *** Shared strings
   , sharedStrings
   , sharedStringsStream
-  ) where
+  )
+  where
 
 import Codec.Archive.Zip.Conduit.UnZip
 import Codec.Archive.Zip.Conduit.Zip
@@ -39,26 +45,34 @@ import Codec.Xlsx.Parser.Internal (addSmlNamespace)
 import Codec.Xlsx.Parser.Stream
 import Codec.Xlsx.Types (ColumnsProperties (..), RowProperties (..),
                          Styles (..), _AutomaticHeight, _CustomHeight,
-                         emptyStyles, rowHeightLens, SheetState (..))
+                         emptyStyles, rowHeightLens, SheetState (..), RowHeight (..))
 import Codec.Xlsx.Types.Cell
 import Codec.Xlsx.Types.Common
 import Codec.Xlsx.Types.Internal.Relationships (odr, pr, odRelNs)
 import Codec.Xlsx.Types.SheetViews
 import Codec.Xlsx.Writer.Internal (nonEmptyElListSimple, toAttrVal, toElement,
                                    txtd, txti)
+import qualified Codec.Xlsx.Writer.Internal as WI
+import Codec.Xlsx.Types.DataValidation (DataValidation)
+import Codec.Xlsx.Types.Internal.DvPair (DvPair (..))
 import Codec.Xlsx.Writer.Internal.Stream
+import Codec.Xlsx.Writer.Internal.Types
 import Conduit (PrimMonad, yield, (.|))
 import qualified Conduit as C
+import qualified Data.Conduit.Internal as CI
 import Codec.Xlsx.LensCompat
 import Control.Monad
 import Control.Monad.Catch
 import Control.Monad.Reader.Class
 import Control.Monad.State.Strict
+import Control.Monad.State.Lazy as StateLazy
 import Data.ByteString (ByteString)
+import qualified Data.ByteString.Lazy as L
 import Data.ByteString.Builder (Builder)
 import Data.Coerce
 import Data.Conduit (ConduitT)
 import qualified Data.Conduit.List as CL
+import qualified Data.Conduit.Lift as CL
 import Data.Foldable (fold, traverse_)
 import Data.List
 import Data.Map.Strict (Map)
@@ -75,6 +89,7 @@ import qualified Text.XML as TXML
 import Text.XML.Stream.Render
 import Text.XML.Unresolved (elementToEvents)
 import Data.Bifunctor (Bifunctor(second))
+import qualified Data.Conduit.List as C
 
 
 upsertSharedStrings :: MonadState SharedStringState m => Row -> m [(Text, Int)]
@@ -113,11 +128,12 @@ data SheetWriteSettings = MkSheetWriteSettings
   , _wsZip              :: ZipOptions -- ^ Enable zipOpt64=True if you intend writing large xlsx files, zip needs 64bit for files over 4gb.
   , _wsColumnProperties :: [ColumnsProperties]
   , _wsRowProperties    :: Map Int RowProperties
-  , _wsStyles           :: Styles
+  , _wsStyles           :: Styles -- NOTE: не используется при записи отдельных sheet; только последнее
+  , _wsSheetState       :: SheetState -- ^ Видимость листа (пишется в workbook.xml)
   }
 instance Show  SheetWriteSettings where
   -- ZipOptions lacks a show instance-}
-  show (MkSheetWriteSettings s _ y r _) = printf "MkSheetWriteSettings{ _wsSheetView=%s, _wsColumnProperties=%s, _wsZip=defaultZipOptions, _wsRowProperties=%s }" (show s) (show y) (show r)
+  show (MkSheetWriteSettings s _ y r _ st) = printf "MkSheetWriteSettings{ _wsSheetView=%s, _wsColumnProperties=%s, _wsZip=defaultZipOptions, _wsRowProperties=%s, _wsSheetState=%s }" (show s) (show y) (show r) (show st)
 makeLenses ''SheetWriteSettings
 
 defaultSettings :: SheetWriteSettings
@@ -126,6 +142,7 @@ defaultSettings = MkSheetWriteSettings
   , _wsColumnProperties = []
   , _wsRowProperties = mempty
   , _wsStyles = emptyStyles
+  , _wsSheetState = Visible
   , _wsZip = defaultZipOptions {
   zipOpt64 = False
   -- There is a magick number in the zip archive package,
@@ -234,6 +251,7 @@ writeXlsxWithConfig (MkWriteXlsxConfig ws ssm iac) = do
   sstrings <- maybe (rowConduits .| sharedStrings) pure ssm
   combinedFiles ws sstrings iac .| zipStream (ws ^. wsZip)
 
+
 combinedFiles :: PrimMonad m
   => SheetWriteSettings
   -> Map Text Int
@@ -256,6 +274,142 @@ combinedFiles settings sharedStrings' sheets =
     , (zipEntry "xl/_rels/workbook.xml.rels", ZipDataSource $ writeWorkbookRels (length sheets) .| eventsToBS)
     , (zipEntry "_rels/.rels", ZipDataSource $ writeRootRels .| eventsToBS)
     ] <> zippedSheets
+
+
+-- | Элемент потока книги. Листы идут по очереди: 'WorkbookSheet', строки листа
+--   и, если нужно, 'WorkbookSheetEnd'; последний элемент — 'WorkbookSharedStrings'.
+data WorkbookItem
+  = WorkbookSheet Text SheetWriteSettings
+  | WorkbookRow RowWithIndexedValues (Maybe RowHeight)
+  | WorkbookSharedStrings
+      { wSharedStrings  :: Map Text Int
+      , wStyles         :: Styles
+      }
+  | WorkbookSheetEnd SheetFooter -- ^ Конец листа: то, что в xml листа идёт после строк
+
+
+-- | Данные листа, которые в xml идут после @sheetData@ и поэтому
+--   становятся известны только после вывода всех строк.
+data SheetFooter = SheetFooter
+  { _sfMerges          :: [Range]
+  , _sfDataValidations :: Map SqRef DataValidation
+  } deriving (Eq, Show)
+
+emptySheetFooter :: SheetFooter
+emptySheetFooter = SheetFooter [] Map.empty
+
+-- | Элемент потока одного листа
+data WriteSheetItem
+  = WriteSheetItemRow RowWithIndexedValues (Maybe RowHeight)
+  | WriteSheetItemEnd SheetFooter
+
+
+-- | Записать xlsx-файл из потока книги.
+--
+--   Строки листов пишутся в файл по мере поступления, shared strings — в конце,
+--   когда известны все. Поток книги читается до конца: после 'WorkbookSharedStrings'
+--   он должен завершиться, а результат, с которым он завершился, — результат кондуита.
+writeXlsxWorkbook
+  :: (MonadThrow m, PrimMonad m)
+  => ConduitT () WorkbookItem m r -- ^ поток книги
+  -> ConduitT () ByteString m r   -- ^ содержимое xlsx-файла
+writeXlsxWorkbook workbook =
+  CL.evalStateLC (C.sealConduitT workbook) (workbookZipEntries `C.fuseUpstream` void xlsxZipStream)
+
+-- | Монада записи: в состоянии — ещё не прочитанная часть потока книги.
+--   @r@ — результат, с которым поток книги завершается.
+type WorkbookStreamT r m = StateLazy.StateT (C.SealedConduitT () WorkbookItem m r) m
+
+-- | Перерабатывает поток книги из состояния в записи zip-архива — части xlsx-файла.
+--   Результат — результат, с которым завершился поток книги.
+workbookZipEntries
+  :: (Monad m, PrimMonad m)
+  => ConduitT () (ZipEntry, ZipData (WorkbookStreamT r m)) (WorkbookStreamT r m) r
+workbookZipEntries = do
+  C.yield (zipEntry "[Content_Types].xml", ZipDataSource $ writeContentTypes .| eventsToBS)
+  C.yield (zipEntry "_rels/.rels", ZipDataSource $ writeRootRels .| eventsToBS)
+  (sharedStrings', styles, workbookItems') <- process (1::Int) []
+  result <- nextWorkbookItem >>= \case
+    Left r  -> pure r
+    Right _ -> error "Wrong sequence: items after shared strings"
+  let sharedStrings'' = C.sourceList $ map snd $ Map.toAscList $ Map.fromList $ map (\(t,i) -> (i,t)) $ Map.toList sharedStrings'
+  C.yield
+    ( zipEntry "xl/workbook.xml"
+    , ZipDataSource $ writeWorkbook (reverse workbookItems')
+          .| renderBuilder ( def {rsNamespaces=[("r", odRelNs)]})
+          .| C.builderToByteString)
+  C.yield (zipEntry "xl/_rels/workbook.xml.rels", ZipDataSource $ writeWorkbookRels (length workbookItems') .| eventsToBS)
+  C.yield (zipEntry "xl/styles.xml", ZipDataByteString $ coerce styles)
+  C.yield (zipEntry "xl/sharedStrings.xml", ZipDataSource $ (sharedStrings'' .| writeSst') .| eventsToBS)
+  pure result
+ where
+  process :: (Monad m, PrimMonad m)
+          => Int
+          -> [(Int, (Text, SheetState))]
+          -> ConduitT ()
+                      (ZipEntry, ZipData (WorkbookStreamT r m))
+                      (WorkbookStreamT r m)
+                      (Map Text Int, Styles, [(Int, (Text, SheetState))])
+  process sheetId workbookItems =
+    nextWorkbookItem >>= \case
+      Left _ -> error "Empty list"
+      Right WorkbookRow{} -> error "Wrong sequence"
+      Right WorkbookSheetEnd{} -> error "Wrong sequence: sheet end without sheet"
+      Right (WorkbookSharedStrings ss fs) -> pure (ss, fs, workbookItems)
+      Right (WorkbookSheet sheetName sheetSettings') -> do
+        let sheetSettings'' = sheetSettings' { _wsStyles = Styles L.empty } -- NOTE styles не используется
+        yield ( zipEntry ("xl/worksheets/sheet" <> Text.pack (show sheetId) <> ".xml")
+              , ZipDataSource $    processSheetRows
+                                .| C.runReaderC sheetSettings'' writeWorkSheetWithIndexedValues
+                                .| eventsToBS
+              )
+        process (succ sheetId) ((sheetId, (sheetName, _wsSheetState sheetSettings')):workbookItems)
+
+
+  processSheetRows
+    :: Monad m
+    => ConduitT ()
+                WriteSheetItem
+                (WorkbookStreamT r m)
+                ()
+  processSheetRows =
+    nextWorkbookItem >>= \case
+      -- поток книги закончился без shared strings: об ошибке сообщит `process`
+      Left _ -> yield (WriteSheetItemEnd emptySheetFooter)
+      Right item@WorkbookSheet{} -> do
+        -- лист закончился без явного конца: следующий лист обработает `process`
+        pushBackWorkbookItem item
+        yield (WriteSheetItemEnd emptySheetFooter)
+      Right item@WorkbookSharedStrings{} -> do
+        pushBackWorkbookItem item
+        yield (WriteSheetItemEnd emptySheetFooter)
+      Right (WorkbookSheetEnd footer) ->
+        yield (WriteSheetItemEnd footer)
+      Right (WorkbookRow row rHeight) -> do
+        yield (WriteSheetItemRow row rHeight)
+        processSheetRows
+
+-- | Взять из состояния следующий элемент потока книги
+--   или результат, с которым поток завершился.
+--
+--   Прочитанная часть сразу убирается из состояния: 'C.SealedConduitT' читается
+--   только один раз, повторное чтение того же значения выполнило бы эффекты потока ещё раз.
+nextWorkbookItem :: Monad m => ConduitT i o (WorkbookStreamT r m) (Either r WorkbookItem)
+nextWorkbookItem = do
+  stream <- get
+  lift (lift (CL.unconsEitherM stream)) >>= \case
+    Left r -> do
+      -- завершившийся поток: при повторном чтении снова даёт тот же результат
+      put (C.sealConduitT (pure r))
+      pure (Left r)
+    Right (item, stream') -> do
+      put stream'
+      pure (Right item)
+
+-- | Вернуть элемент в начало потока книги
+pushBackWorkbookItem :: Monad m => WorkbookItem -> ConduitT i o (WorkbookStreamT r m) ()
+pushBackWorkbookItem item = modify (\stream -> C.sealConduitT (C.yield item >> C.unsealConduitT stream))
+
 
 el :: Monad m => Name -> Monad m => forall i.  ConduitT i Event m () -> ConduitT i Event m ()
 el x = tag x mempty
@@ -336,6 +490,9 @@ writeSst sharedStrings' = doc (addSmlNamespace "sst") $
     void $ traverse (el (addSmlNamespace "si") .  el (addSmlNamespace "t") . content . fst
                   ) $ sortBy (\(_, i) (_, y :: Int) -> compare i y) $ Map.toList sharedStrings'
 
+writeSst' ::  Monad m  => ConduitT Text Event m ()
+writeSst' = doc (addSmlNamespace "sst") $ C.awaitForever $ el (addSmlNamespace "si") . el (addSmlNamespace "t") . content
+
 writeEvents ::  PrimMonad m => ConduitT Event Builder m ()
 writeEvents = renderBuilder def
 
@@ -369,6 +526,14 @@ columns = do
       cols = nonEmptyElListSimple (addSmlNamespace "cols") $ map (toElement (addSmlNamespace "col")) colProps
   traverse_ (C.yieldMany . elementToEvents . toXMLElement) cols
 
+columnsWithIndexedValues :: MonadReader SheetWriteSettings m => ConduitT i Event m ()
+columnsWithIndexedValues = do
+  colProps <- view wsColumnProperties
+  let cols :: Maybe TXML.Element
+      cols = nonEmptyElListSimple (addSmlNamespace "cols") $ map (toElement (addSmlNamespace "col")) colProps
+  traverse_ (C.yieldMany . elementToEvents . toXMLElement) cols
+
+
 writeWorkSheet :: MonadReader SheetWriteSettings  m => Map Text Int  -> ConduitT Row Event m ()
 writeWorkSheet sharedStrings' = doc (addSmlNamespace "worksheet") $ do
     sheetViews
@@ -376,6 +541,32 @@ writeWorkSheet sharedStrings' = doc (addSmlNamespace "worksheet") $ do
     tag (addSmlNamespace "sheetFormatPr") (attr "baseColWidth" "10" <> attr "defaultRowHeight" "16") (pure ())
     columns
     el (addSmlNamespace "sheetData") $ C.awaitForever (mapRow sharedStrings')
+
+writeWorkSheetWithIndexedValues :: MonadReader SheetWriteSettings  m => ConduitT WriteSheetItem Event m ()
+writeWorkSheetWithIndexedValues = doc (addSmlNamespace "worksheet") $ do
+    sheetViews
+    columnsWithIndexedValues
+    -- `tag` не возвращает результат вложенного кондуита, поэтому открываем и закрываем вручную
+    yield $ EventBeginElement (addSmlNamespace "sheetData") []
+    footer <- rows
+    yield $ EventEndElement $ addSmlNamespace "sheetData"
+    sheetFooter footer
+  where
+    rows = C.await >>= \case
+      Nothing                              -> pure emptySheetFooter
+      Just (WriteSheetItemEnd footer)      -> pure footer
+      Just (WriteSheetItemRow row rHeight) -> do
+        mapRowWithIndexedValues (row, rHeight)
+        rows
+
+-- | Элементы листа после @sheetData@, в порядке схемы CT_Worksheet
+sheetFooter :: Monad m => SheetFooter -> forall i . ConduitT i Event m ()
+sheetFooter SheetFooter{..} = traverse_ (C.yieldMany . elementToEvents . setNameSpaceRec spreadSheetNS . toXMLElement) $ catMaybes
+  [ nonEmptyElListSimple "mergeCells"
+      [ WI.leafElement "mergeCell" [("ref" WI..= r)] | r <- _sfMerges ]
+  , nonEmptyElListSimple "dataValidations" $ map (toElement "dataValidation" . DvPair) (Map.toList _sfDataValidations)
+  ]
+
 
 mapRow :: MonadReader SheetWriteSettings m => Map Text Int -> Row -> ConduitT Row Event m ()
 mapRow sharedStrings' sheetItem = do
@@ -387,6 +578,20 @@ mapRow sharedStrings' sheetItem = do
   where
     rowIx = sheetItem ^. ri_row_index
     ixAttr = attr "r" $ toAttrVal rowIx
+
+mapRowWithIndexedValues :: Monad m => (RowWithIndexedValues, Maybe RowHeight) -> forall i . ConduitT i Event m ()
+mapRowWithIndexedValues (sheetItem, rHeight) = do
+  let rowAttr :: Attributes
+      rowAttr = ixAttr <> foldMap heightAttr rHeight
+  tag (addSmlNamespace "row") rowAttr $
+    void $ itraverse (mapCellWithIndexedValue rowIx) (sheetItem ^. ri_cell_wiv_row)
+  where
+    rowIx = sheetItem ^. ri_row_wiv_index
+    ixAttr = attr "r" (toAttrVal rowIx)
+    heightAttr = \case
+      CustomHeight h    -> attr "ht" (txtd h) <> attr "customHeight" "true"
+      AutomaticHeight h -> attr "ht" (txtd h)
+
 
 mapCell ::
   Monad m => Map Text Int -> RowIndex -> Int -> Cell -> ConduitT Row Event m ()
@@ -403,6 +608,29 @@ mapCell sharedStrings' rix cix' cell =
       <> foldMap (attr "s" . txti) (cell ^. cellStyle)
     ref :: Text
     ref = coerce $ singleCellRef (rix, cix)
+
+mapCellWithIndexedValue
+  :: Monad m
+  => RowIndex
+  -> Int
+  -> CellWithIndexedValue
+  -> forall i . ConduitT i Event m ()
+mapCellWithIndexedValue rix cix' (CellWithIndexedValue cell m_shared_idx) =
+  when (has (cellValue . _Just) cell || has (cellStyle . _Just) cell || has (cellFormula . _Just) cell) $
+    C.yieldMany $ elementToEvents $ setNameSpaceRec spreadSheetNS $ toXMLElement $
+      WI.elementList "c" (refAttr <> styleAttr <> typeAttr) (catMaybes [formulaEl, valueEl])
+  where
+    refAttr   = [("r" WI..= singleCellRef (rix, ColumnIndex cix'))]
+    styleAttr = foldMap (\st -> [("s", txti st)]) (cell ^. cellStyle)
+    formulaEl = toElement "f" <$> cell ^. cellFormula
+    (typeAttr, valueEl) = case (cell ^. cellValue, m_shared_idx) of
+      (_, Just idx)            -> ([("t", "s")], Just $ WI.elementContent "v" (txti idx))
+      (Nothing, Nothing)       -> ([], Nothing)
+      (Just (CellText t), _)   -> ([("t", "inlineStr")], Just $ toElement "is" (XlsxText t))
+      (Just (CellRich r), _)   -> ([("t", "inlineStr")], Just $ toElement "is" (XlsxRichText r))
+      (Just (CellDouble d), _) -> ([("t", "n")], Just $ WI.elementContent "v" (toAttrVal d))
+      (Just (CellBool b), _)   -> ([("t", "b")], Just $ WI.elementContent "v" (toAttrVal b))
+      (Just (CellError e), _)  -> ([("t", "e")], Just $ WI.elementContent "v" (toAttrVal e))
 
 renderCellType :: Map Text Int -> Cell -> Attributes
 renderCellType sharedStrings' cell =
@@ -435,3 +663,7 @@ renderType sharedStrings' = \case
   CellBool _ -> "b"
   CellRich _ -> "r"
   CellError _ -> "e"
+
+
+xlsxZipStream :: (MonadThrow m, PrimMonad m) => CI.ConduitM  (ZipEntry, ZipData m) ByteString  m Word64
+xlsxZipStream = zipStream (defaultZipOptions { zipOpt64 = False })
