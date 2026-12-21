@@ -55,6 +55,7 @@ import Text.Printf
 import Data.Conduit
 import Control.Arrow ((&&&))
 import Data.Maybe (fromJust)
+import qualified Text.XML as X
 
 tshow :: Show a => a -> Text
 tshow = Text.pack . show
@@ -91,6 +92,10 @@ tests =
         $ readWriteMultipleSheets multipleSheetsWorkbook
       -- , testCase "Write as stream, see if memory based implementation can read it" $ readWrite testXlsx
       -- TODO forall SheetItem write that can be read
+      ],
+
+      testGroup "Writer/worksheet xml"
+      [ testCase "sheetFormatPr goes after sheetViews and before cols" worksheetElementOrder
       ],
 
       testGroup "Reader/inline strings"
@@ -214,6 +219,27 @@ multipleSheetsWorkbook = simpleWorkbook
     sheet3 = toWs [ ((RowIndex 1, ColumnIndex 1), cellValue ?~ CellText "text at A1 Sheet3" $ def)
                  , ((RowIndex 1, ColumnIndex 2), cellValue ?~ CellText "text at B1 Sheet3" $ def) ]
             & wsState .~ Hidden
+
+-- | The elements of the worksheet xml written by the stream writer
+--   follow the order of CT_Worksheet
+worksheetElementOrder :: IO ()
+worksheetElementOrder = do
+  bs <- runConduitRes $ void (SW.writeXlsx settings $ C.yieldMany rows) .| C.foldC
+  BS.writeFile "testoutput.xlsx" bs
+  sheetXml <- Zip.withArchive "testoutput.xlsx" $
+    Zip.getEntry =<< Zip.mkEntrySelector "xl/worksheets/sheet1.xml"
+  let root = X.documentRoot $ X.parseLBS_ X.def $ LB.fromStrict sheetXml
+      children = [ e | X.NodeElement e <- X.elementNodes root ]
+      formatPr = [ X.elementAttributes e | e <- children
+                                         , X.nameLocalName (X.elementName e) == "sheetFormatPr" ]
+  ["sheetViews", "sheetFormatPr", "cols", "sheetData"]
+    @==? map (X.nameLocalName . X.elementName) children
+  [M.fromList [("baseColWidth", "10"), ("defaultRowHeight", "16")]] @==? formatPr
+  where
+    settings = SW.defaultSettings
+      & SW.wsSheetView .~ [def]
+      & SW.wsColumnProperties .~ [ColumnsProperties 1 1 (Just 20) Nothing False False False]
+    rows = [MkRow 1 (IM.fromList [(1, def & cellValue ?~ CellText "text at A1")])]
 
 inlineStringsAreParsed :: IO ()
 inlineStringsAreParsed = do
