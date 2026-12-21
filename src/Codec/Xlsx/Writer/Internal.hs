@@ -43,7 +43,6 @@ module Codec.Xlsx.Writer.Internal (
   ) where
 
 import qualified Data.Map as Map
-import Data.Char
 import Data.Maybe (catMaybes)
 import Data.String (fromString)
 import Data.Text (Text)
@@ -229,5 +228,11 @@ justTrue :: Bool -> Maybe Bool
 justTrue = justNonDef False
 
 
+-- | Drop the characters XML 1.0 does not allow in a document: control
+--   characters other than tab, line feed and carriage return, and U+FFFE,
+--   U+FFFF. 'Text' cannot hold surrogates, so they need no check.
 cleanText :: Text -> Text
-cleanText = T.filter (\x -> (ord x == 10 || ord x >= 13) && ord x /= 31)
+cleanText = T.filter isXmlChar
+  where
+    isXmlChar c = c == '\t' || c == '\n' || c == '\r'
+               || (c >= ' ' && c /= '\xFFFE' && c /= '\xFFFF')
