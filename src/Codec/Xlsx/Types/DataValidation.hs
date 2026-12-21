@@ -1,4 +1,3 @@
-{-# LANGUAGE CPP #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -33,11 +32,7 @@ module Codec.Xlsx.Types.DataValidation
 
 import Control.Applicative ((<|>))
 import Control.DeepSeq (NFData)
-#ifdef USE_MICROLENS
-import Lens.Micro.TH (makeLenses)
-#else
-import Control.Lens.TH (makeLenses)
-#endif
+import Codec.Xlsx.LensCompat (makeLenses)
 import Control.Monad ((>=>), guard)
 import Data.ByteString (ByteString)
 import Data.Char (isSpace)
@@ -106,6 +101,9 @@ data DataValidation = DataValidation
     , _dvPrompt           :: Maybe Text
     , _dvPromptTitle      :: Maybe Text
     , _dvShowDropDown     :: Bool
+    -- ^ A boolean value indicating whether to display a dropdown combo box for a list type data validation.
+    -- Note that it has an inverted logic, false shows the dropdown list and true will render the dropdown as
+    -- plain text instead.
     , _dvShowErrorMessage :: Bool
     , _dvShowInputMessage :: Bool
     , _dvValidationType   :: ValidationType
@@ -210,7 +208,7 @@ readValidationType _ "custom" cur = do
     f <- fromCursor cur
     return $ ValidationTypeCustom f
 readValidationType _ "list" cur = do
-    f  <- cur $/ element (n_ "formula1") >=> fromCursor
+    f  <- cur $/ element (addSmlNamespace "formula1") >=> fromCursor
     as <- maybeToList $ readListFormulas f
     return $ ValidationTypeList as
 readValidationType op ty cur = do
@@ -254,11 +252,11 @@ readListFormulas (Formula f) = readQuotedList f <|> readUnquotedCellRange f
 readOpExpression2 :: Text -> Cursor -> [ValidationExpression]
 readOpExpression2 op cur
     | op `elem` ["between", "notBetween"] = do
-        f1 <- cur $/ element (n_ "formula1") >=> fromCursor
-        f2 <- cur $/ element (n_ "formula2") >=> fromCursor
+        f1 <- cur $/ element (addSmlNamespace "formula1") >=> fromCursor
+        f2 <- cur $/ element (addSmlNamespace "formula2") >=> fromCursor
         readValExpression op [f1,f2]
 readOpExpression2 op cur = do
-    f <- cur $/ element (n_ "formula1") >=> fromCursor
+    f <- cur $/ element (addSmlNamespace "formula1") >=> fromCursor
     readValExpression op [f]
 
 readValidationTypeOpExp :: Text -> ValidationExpression -> [ValidationType]
@@ -335,7 +333,7 @@ instance ToElement DataValidation where
           ValidationTypeWhole f      -> opExp $ viewValidationExpression f
           ValidationTypeList as      ->
             let renderPlainList l =
-                  let csvFy xs = T.intercalate "," xs
+                  let csvFy = T.intercalate ","
                       reQuote x = '"' `T.cons`  x `T.snoc` '"'
                     in reQuote (csvFy l)
                 f = Formula $

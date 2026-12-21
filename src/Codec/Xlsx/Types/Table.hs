@@ -1,15 +1,10 @@
-{-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE DeriveGeneric #-}
 module Codec.Xlsx.Types.Table where
 
-#ifdef USE_MICROLENS
-import Lens.Micro.TH (makeLenses)
-#else
-import Control.Lens (makeLenses)
-#endif
+import Codec.Xlsx.LensCompat (makeLenses)
 import Control.DeepSeq (NFData)
 import Data.Maybe (catMaybes, maybeToList)
 import Data.Text (Text)
@@ -90,9 +85,9 @@ instance FromCursor Table where
     tblDisplayName <- fromAttribute "displayName" c
     tblName <- maybeAttribute "name" c
     tblRef <- fromAttribute "ref" c
-    tblAutoFilter <- maybeFromElement (n_ "autoFilter") c
+    tblAutoFilter <- maybeFromElement (addSmlNamespace "autoFilter") c
     let tblColumns =
-          c $/ element (n_ "tableColumns") &/ element (n_ "tableColumn") >=>
+          c $/ element (addSmlNamespace "tableColumns") &/ element (addSmlNamespace "tableColumn") >=>
           fmap TableColumn . fromAttribute "name"
     return Table {..}
 

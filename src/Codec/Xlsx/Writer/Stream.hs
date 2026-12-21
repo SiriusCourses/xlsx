@@ -1,4 +1,3 @@
-{-# LANGUAGE CPP                 #-}
 {-# LANGUAGE ConstraintKinds     #-}
 {-# LANGUAGE DataKinds           #-}
 {-# LANGUAGE FlexibleContexts    #-}
@@ -13,7 +12,9 @@
 --   large Excel files while remaining in constant memory.
 module Codec.Xlsx.Writer.Stream
   ( writeXlsx
+  , writeXlsxMultipleSheets
   , writeXlsxWithSharedStrings
+  , writeXlsxWithConfig
   , SheetWriteSettings(..)
   , defaultSettings
   , wsSheetView
@@ -21,6 +22,12 @@ module Codec.Xlsx.Writer.Stream
   , wsColumnProperties
   , wsRowProperties
   , wsStyles
+  , WriteXlsxConfig
+  , defWriteXlsxConfig
+  , setWriteSettings
+  , setSharedStringsMap
+  , setNamesAndConduits
+  , setNameInfosAndConduits
   -- *** Shared strings
   , sharedStrings
   , sharedStringsStream
@@ -28,26 +35,21 @@ module Codec.Xlsx.Writer.Stream
 
 import Codec.Archive.Zip.Conduit.UnZip
 import Codec.Archive.Zip.Conduit.Zip
-import Codec.Xlsx.Parser.Internal (n_)
+import Codec.Xlsx.Parser.Internal (addSmlNamespace)
 import Codec.Xlsx.Parser.Stream
 import Codec.Xlsx.Types (ColumnsProperties (..), RowProperties (..),
                          Styles (..), _AutomaticHeight, _CustomHeight,
-                         emptyStyles, rowHeightLens)
+                         emptyStyles, rowHeightLens, SheetState (..))
 import Codec.Xlsx.Types.Cell
 import Codec.Xlsx.Types.Common
-import Codec.Xlsx.Types.Internal.Relationships (odr, pr)
+import Codec.Xlsx.Types.Internal.Relationships (odr, pr, odRelNs)
 import Codec.Xlsx.Types.SheetViews
 import Codec.Xlsx.Writer.Internal (nonEmptyElListSimple, toAttrVal, toElement,
                                    txtd, txti)
 import Codec.Xlsx.Writer.Internal.Stream
 import Conduit (PrimMonad, yield, (.|))
 import qualified Conduit as C
-#ifdef USE_MICROLENS
-import Data.Traversable.WithIndex
-import Lens.Micro.Platform
-#else
-import Control.Lens
-#endif
+import Codec.Xlsx.LensCompat
 import Control.Monad
 import Control.Monad.Catch
 import Control.Monad.Reader.Class
@@ -72,6 +74,7 @@ import Text.XML (toXMLElement)
 import qualified Text.XML as TXML
 import Text.XML.Stream.Render
 import Text.XML.Unresolved (elementToEvents)
+import Data.Bifunctor (Bifunctor(second))
 
 
 upsertSharedStrings :: MonadState SharedStringState m => Row -> m [(Text, Int)]
@@ -138,18 +141,30 @@ defaultSettings = MkSheetWriteSettings
 --  This first runs 'sharedStrings' and then 'writeXlsxWithSharedStrings'.
 --  If you want xlsx files this is the most obvious function to use.
 --  the others are exposed in case you can cache the shared strings for example.
---
---  Note that the current implementation concatenates everything into a single sheet.
---  In other words there is no support for writing multiple sheets
+-- See also 'writeXlsxMultipleSheets'.
 writeXlsx :: MonadThrow m
     => PrimMonad m
     => SheetWriteSettings -- ^ use 'defaultSettings'
     -> ConduitT () Row m () -- ^ the conduit producing sheetitems
     -> ConduitT () ByteString m Word64 -- ^ result conduit producing xlsx files
 writeXlsx settings sheetC = do
-    sstrings  <- sheetC .| sharedStrings
-    writeXlsxWithSharedStrings settings sstrings sheetC
+    writeXlsxWithConfig (defWriteXlsxConfig
+                        & setWriteSettings settings
+                        & setNamesAndConduits [("Sheet1", sheetC)])
 
+-- | Same as 'writeXlsx' but write to multiple sheets.
+writeXlsxMultipleSheets :: MonadThrow m
+    => PrimMonad m
+    => SheetWriteSettings
+    -- ^ use 'defaultSettings'.
+    -- Currently, all sheets will use the same setting.
+    -> [(Text, ConduitT () Row m ())]
+    -- ^ the conduits producing sheetitems for each sheet
+    -> ConduitT () ByteString m Word64 -- ^ result conduit producing xlsx files
+writeXlsxMultipleSheets settings sheets = do
+    writeXlsxWithConfig (defWriteXlsxConfig
+                        & setWriteSettings settings
+                        & setNamesAndConduits sheets)
 
 -- TODO maybe should use bimap instead: https://hackage.haskell.org/package/bimap-0.4.0/docs/Data-Bimap.html
 -- it guarantees uniqueness of both text and int
@@ -169,32 +184,78 @@ writeXlsx settings sheetC = do
 writeXlsxWithSharedStrings :: MonadThrow m => PrimMonad m
     => SheetWriteSettings
     -> Map Text Int -- ^ shared strings table
-    -> ConduitT () Row m ()
+    -> [(Text, ConduitT () Row m ())]
     -> ConduitT () ByteString m Word64
-writeXlsxWithSharedStrings settings sharedStrings' items =
-  combinedFiles settings sharedStrings' items .| zipStream (settings ^. wsZip)
+writeXlsxWithSharedStrings settings sharedStrings' sheets =
+  writeXlsxWithConfig (defWriteXlsxConfig
+                      & setWriteSettings settings
+                      & setSharedStringsMap (Just sharedStrings')
+                      & setNamesAndConduits sheets)
 
--- massive amount of boilerplate needed for excel to function
-boilerplate :: forall m . PrimMonad m  => SheetWriteSettings -> Map Text Int -> [(ZipEntry,  ZipData m)]
-boilerplate settings sharedStrings' =
-  [ (zipEntry "xl/sharedStrings.xml", ZipDataSource $ writeSst sharedStrings' .| eventsToBS)
-  , (zipEntry "[Content_Types].xml", ZipDataSource $ writeContentTypes .| eventsToBS)
-  , (zipEntry "xl/workbook.xml", ZipDataSource $ writeWorkbook .| eventsToBS)
-  , (zipEntry "xl/styles.xml", ZipDataByteString $ coerce $ settings ^. wsStyles)
-  , (zipEntry "xl/_rels/workbook.xml.rels", ZipDataSource $ writeWorkbookRels .| eventsToBS)
-  , (zipEntry "_rels/.rels", ZipDataSource $ writeRootRels .| eventsToBS)
-  ]
+-- | Configure how to write to an xlsx. Provides setters but no getters to
+-- hide internals for future compatibility
+data WriteXlsxConfig m = MkWriteXlsxConfig
+  { _writeSettings :: SheetWriteSettings
+  , _sharedStringsMap :: Maybe (Map Text Int)
+  , _infosAndConduits :: [((Text, SheetState), ConduitT () Row m ())]
+  }
+
+-- | Create a blank config. Uses the default write setting config, derives shared
+-- strings from the conduits and has no conduits or sheet informations within.
+defWriteXlsxConfig :: WriteXlsxConfig m
+defWriteXlsxConfig = MkWriteXlsxConfig defaultSettings mempty []
+
+-- | Overwrite the existing sheet write settings.
+setWriteSettings :: SheetWriteSettings -> WriteXlsxConfig m -> WriteXlsxConfig m
+setWriteSettings ws (MkWriteXlsxConfig _ ssm iac) = MkWriteXlsxConfig ws ssm iac
+
+-- | Set the shared strings map. If set to Nothing, derives the shared strings
+-- from the conduits.
+setSharedStringsMap :: Maybe (Map Text Int) -> WriteXlsxConfig m -> WriteXlsxConfig m
+setSharedStringsMap ssm (MkWriteXlsxConfig ws _ iac) = MkWriteXlsxConfig ws ssm iac
+
+-- | Set the sheet infos and conduits for each sheet.
+setNameInfosAndConduits :: [((Text, SheetState), ConduitT () Row m ())] -> WriteXlsxConfig m -> WriteXlsxConfig m
+setNameInfosAndConduits iac (MkWriteXlsxConfig ws ssm _) = MkWriteXlsxConfig ws ssm iac
+
+-- | Set the names and conduits for each sheet. The sheet info is derived from
+-- the ordering.
+setNamesAndConduits :: [(Text, ConduitT () Row m ())] -> WriteXlsxConfig m -> WriteXlsxConfig m
+setNamesAndConduits nacs (MkWriteXlsxConfig ws ssm _) = MkWriteXlsxConfig ws ssm infosAndConduits'
+  where
+  infosAndConduits' = nacs <&> \(n, c) -> ((n, Visible), c)
+
+-- | Write to an XLSX using the 'WriteXlsxConfig' structure.
+writeXlsxWithConfig :: MonadThrow m => PrimMonad m
+    => WriteXlsxConfig m
+    -> ConduitT () ByteString m Word64
+writeXlsxWithConfig (MkWriteXlsxConfig ws ssm iac) = do
+  let rowConduits = foldr ((>>) . snd) mempty iac
+  sstrings <- maybe (rowConduits .| sharedStrings) pure ssm
+  combinedFiles ws sstrings iac .| zipStream (ws ^. wsZip)
 
 combinedFiles :: PrimMonad m
   => SheetWriteSettings
   -> Map Text Int
-  -> ConduitT () Row m ()
+  -> [((Text, SheetState), ConduitT () Row m ())]
   -> ConduitT () (ZipEntry, ZipData m) m ()
-combinedFiles settings sharedStrings' items =
+combinedFiles settings sharedStrings' sheets =
+  let indicesAndSheets = zip [1..] sheets
+      zippedSheets = map (\(sheetId, (_, rowConduit)) ->
+        ( zipEntry ("xl/worksheets/sheet" <> Text.pack (show sheetId) <> ".xml")
+        , ZipDataSource $ rowConduit .| C.runReaderC settings (writeWorkSheet sharedStrings') .| eventsToBS
+        )) indicesAndSheets
+  in
   C.yieldMany $
-    boilerplate settings  sharedStrings' <>
-    [(zipEntry "xl/worksheets/sheet1.xml", ZipDataSource $
-       items .| C.runReaderC settings (writeWorkSheet sharedStrings') .| eventsToBS )]
+    [ (zipEntry "xl/sharedStrings.xml", ZipDataSource $ writeSst sharedStrings' .| eventsToBS)
+    , (zipEntry "[Content_Types].xml", ZipDataSource $ writeContentTypes .| eventsToBS)
+    , (zipEntry "xl/workbook.xml", ZipDataSource $ writeWorkbook (map (second fst) indicesAndSheets)
+    .| renderBuilder ( def {rsNamespaces=[("r", odRelNs)]})
+    .| C.builderToByteString)
+    , (zipEntry "xl/styles.xml", ZipDataByteString $ coerce $ settings ^. wsStyles)
+    , (zipEntry "xl/_rels/workbook.xml.rels", ZipDataSource $ writeWorkbookRels (length sheets) .| eventsToBS)
+    , (zipEntry "_rels/.rels", ZipDataSource $ writeRootRels .| eventsToBS)
+    ] <> zippedSheets
 
 el :: Monad m => Name -> Monad m => forall i.  ConduitT i Event m () -> ConduitT i Event m ()
 el x = tag x mempty
@@ -208,7 +269,6 @@ override content' part =
       (attr "ContentType" content'
        <> attr "PartName" part) $ pure ()
 
-
 -- | required by Excel.
 writeContentTypes :: Monad m => forall i.  ConduitT i Event m ()
 writeContentTypes = doc "{http://schemas.openxmlformats.org/package/2006/content-types}Types" $ do
@@ -220,14 +280,19 @@ writeContentTypes = doc "{http://schemas.openxmlformats.org/package/2006/content
     override "application/vnd.openxmlformats-package.relationships+xml" "/_rels/.rels"
 
 -- | required by Excel.
-writeWorkbook :: Monad m => forall i.  ConduitT i Event m ()
-writeWorkbook = doc (n_ "workbook") $ do
-    el (n_ "sheets") $ do
-      tag (n_ "sheet")
-        (attr "name" "Sheet1"
-         <> attr "sheetId" "1" <>
-         attr (odr "id") "rId3") $
-        pure ()
+writeWorkbook :: Monad m => [(Int, (Text, SheetState))] -> forall i.  ConduitT i Event m ()
+writeWorkbook sheetInfos =
+  let addSheet (sheetId, (sheetName, visibility)) = tag (addSmlNamespace "sheet")
+          (attr "name" sheetName
+          <> attr "sheetId" (Text.pack $ show sheetId)
+          <> attr (odr "id") ("rId" <> (Text.pack $ show (sheetId + 2)))
+          <> attr "state" (case visibility of
+                              Visible    -> "visible"
+                              Hidden     -> "hidden"
+                              VeryHidden -> "veryHidden")
+          ) $ pure ()
+  in doc (addSmlNamespace "workbook") $
+    el (addSmlNamespace "sheets") $ mapM_ addSheet sheetInfos
 
 doc :: Monad m => Name ->  forall i.  ConduitT i Event m () -> ConduitT i Event m ()
 doc root docM = do
@@ -243,11 +308,12 @@ relationship target id' type' =
       <> attr "Target" target
     ) $ pure ()
 
-writeWorkbookRels :: Monad m => forall i.  ConduitT i Event m ()
-writeWorkbookRels = doc (pr "Relationships") $  do
+writeWorkbookRels :: Monad m => forall i. Int -> ConduitT i Event m ()
+writeWorkbookRels sheetCount = doc (pr "Relationships") $ do
   relationship "sharedStrings.xml" 1 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
-  relationship "worksheets/sheet1.xml" 3 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
   relationship "styles.xml" 2 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+  let schema = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+  mapM_ (\sheetId -> relationship ("worksheets/sheet" <> (Text.pack (show sheetId)) <> ".xml") (sheetId + 2) schema) [1..sheetCount]
 
 writeRootRels :: Monad m => forall i.  ConduitT i Event m ()
 writeRootRels = doc (pr "Relationships") $
@@ -266,26 +332,26 @@ eventsToBS :: PrimMonad m  => ConduitT Event ByteString m ()
 eventsToBS = writeEvents .| C.builderToByteString
 
 writeSst ::  Monad m  => Map Text Int  -> forall i.  ConduitT i Event m ()
-writeSst sharedStrings' = doc (n_ "sst") $
-    void $ traverse (el (n_ "si") .  el (n_ "t") . content . fst
+writeSst sharedStrings' = doc (addSmlNamespace "sst") $
+    void $ traverse (el (addSmlNamespace "si") .  el (addSmlNamespace "t") . content . fst
                   ) $ sortBy (\(_, i) (_, y :: Int) -> compare i y) $ Map.toList sharedStrings'
 
 writeEvents ::  PrimMonad m => ConduitT Event Builder m ()
-writeEvents = renderBuilder (def {rsPretty=False})
+writeEvents = renderBuilder def
 
 sheetViews :: forall m . MonadReader SheetWriteSettings m => forall i . ConduitT i Event m ()
 sheetViews = do
   sheetView <- view wsSheetView
 
-  unless (null sheetView) $ el (n_ "sheetViews") $ do
+  unless (null sheetView) $ el (addSmlNamespace "sheetViews") $ do
     let
         view' :: [Element]
-        view' = setNameSpaceRec spreadSheetNS . toXMLElement .  toElement (n_ "sheetView") <$> sheetView
+        view' = setNameSpaceRec spreadSheetNS . toXMLElement .  toElement (addSmlNamespace "sheetView") <$> sheetView
 
     C.yieldMany $ elementToEvents =<< view'
 
 spreadSheetNS :: Text
-spreadSheetNS = fold $ nameNamespace $ n_ ""
+spreadSheetNS = fold $ nameNamespace $ addSmlNamespace ""
 
 setNameSpaceRec :: Text -> Element -> Element
 setNameSpaceRec space xelm =
@@ -300,23 +366,23 @@ columns :: MonadReader SheetWriteSettings m => ConduitT Row Event m ()
 columns = do
   colProps <- view wsColumnProperties
   let cols :: Maybe TXML.Element
-      cols = nonEmptyElListSimple (n_ "cols") $ map (toElement (n_ "col")) colProps
+      cols = nonEmptyElListSimple (addSmlNamespace "cols") $ map (toElement (addSmlNamespace "col")) colProps
   traverse_ (C.yieldMany . elementToEvents . toXMLElement) cols
 
 writeWorkSheet :: MonadReader SheetWriteSettings  m => Map Text Int  -> ConduitT Row Event m ()
-writeWorkSheet sharedStrings' = doc (n_ "worksheet") $ do
+writeWorkSheet sharedStrings' = doc (addSmlNamespace "worksheet") $ do
     sheetViews
     columns
     -- <sheetFormatPr baseColWidth="10" defaultRowHeight="16" x14ac:dyDescent="0.2"/>
-    tag (n_ "sheelFormatPr") (attr "baseColWidth" "10" <> attr "defaultRowHeight" "16") (pure ())
-    el (n_ "sheetData") $ C.awaitForever (mapRow sharedStrings')
+    tag (addSmlNamespace "sheelFormatPr") (attr "baseColWidth" "10" <> attr "defaultRowHeight" "16") (pure ())
+    el (addSmlNamespace "sheetData") $ C.awaitForever (mapRow sharedStrings')
 
 mapRow :: MonadReader SheetWriteSettings m => Map Text Int -> Row -> ConduitT Row Event m ()
 mapRow sharedStrings' sheetItem = do
   mRowProp <- preview $ wsRowProperties . ix (unRowIndex rowIx) . rowHeightLens . _Just . failing _CustomHeight _AutomaticHeight
   let rowAttr :: Attributes
       rowAttr = ixAttr <> fold (attr "ht" . txtd <$> mRowProp)
-  tag (n_ "row") rowAttr $
+  tag (addSmlNamespace "row") rowAttr $
     void $ itraverse (mapCell sharedStrings' rowIx) (sheetItem ^. ri_cell_row)
   where
     rowIx = sheetItem ^. ri_row_index
@@ -326,9 +392,9 @@ mapCell ::
   Monad m => Map Text Int -> RowIndex -> Int -> Cell -> ConduitT Row Event m ()
 mapCell sharedStrings' rix cix' cell =
   when (has (cellValue . _Just) cell || has (cellStyle . _Just) cell) $
-  tag (n_ "c") celAttr $
+  tag (addSmlNamespace "c") celAttr $
     when (has (cellValue . _Just) cell) $
-    el (n_ "v") $
+    el (addSmlNamespace "v") $
       content $ renderCell sharedStrings' cell
   where
     cix = ColumnIndex cix'
