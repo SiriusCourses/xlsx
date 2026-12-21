@@ -1,3 +1,29 @@
+1.3.0
+------------
+* fix row/column rendering in comment shapes 
+  (thanks to Tom Ellis <tom-github@jaguarpaw.co.uk> for reporting)
+* support for monad of no return (thanks to Kevin Brubeck Unhammer <unhammer@fsfe.org>)
+* dropped support for GHC 9.2.* and 9.4.* and added support for GHC 9.10.* and 9.12.*
+
+1.2.0
+------------
+* expose sheet state in stream parser
+  (thanks to Benjamin McRae <benjamin@supercede.com>)
+* drop unnecessary `n`  namespace from stream writer
+  (thanks to Michael Schneider <michael@m1-s.com>)
+* add support support for writing multiple sheets with stream writer
+  (thanks to Michael Schneider <michael@m1-s.com>)
+
+1.1.4
+------------
+* fix the problem with leading slashes for comments, drawings and pivot tables
+  (thanks to  mindston <mindston@eml.cc>)
+
+1.1.3
+------------
+* fixed compatibility with xml-conduit moving `rsPretty` into internal module
+* dropped support for GHC 9.0.* and added support for GHC 9.8.*
+
 1.1.2
 ------------
 * Strip leading slash from target paths in relations as the ECMA-376 spec requires

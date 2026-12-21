@@ -13,19 +13,19 @@ jobs:
       matrix:
         include:
         - os: ubuntu-latest
-          stack-yaml: stack-lts-19.yaml # GHC 9.0
-          extra-args: ""
-        - os: ubuntu-latest
-          stack-yaml: stack-lts-19.yaml
+          stack-yaml: stack-lts-22.yaml
           extra-args: "--flag xlsx:microlens"
         - os: ubuntu-latest
-          stack-yaml: stack-lts-20.yaml # GHC 9.2
+          stack-yaml: stack-lts-22.yaml # GHC 9.6
           extra-args: ""
         - os: ubuntu-latest
-          stack-yaml: stack-lts-21.yaml # GHC 9.4
+          stack-yaml: stack-lts-23.yaml # GHC 9.8
           extra-args: ""
         - os: ubuntu-latest
-          stack-yaml: stack-nightly.yaml
+          stack-yaml: stack-lts-24.yaml # GHC 9.10
+          extra-args: ""
+        - os: ubuntu-latest
+          stack-yaml: stack-nightly.yaml # GHC 9.12
           extra-args: ""
     steps:
       - name: Clone project
@@ -35,10 +35,15 @@ jobs:
         with:
           path: ~/.stack
           key: ${{ runner.os }}-${{ hashFiles(matrix.stack-yaml) }}-${{ matrix.extra-args }}
-      - name: Build and run tests
+      - name: Build
         shell: bash
         run: |
             set -ex
+            sudo apt-get -y install libbz2-dev
             stack upgrade
             stack --version
-            stack test --fast --stack-yaml=${{ matrix.stack-yaml }} ${{ matrix.extra-args }}
+            stack build --fast --stack-yaml=${{ matrix.stack-yaml }} ${{ matrix.extra-args }}
+      - name: Test
+        shell: bash
+        run: |
+          stack test --fast --stack-yaml=${{ matrix.stack-yaml }} ${{ matrix.extra-args }}

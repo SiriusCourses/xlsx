@@ -1,4 +1,3 @@
-{-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards   #-}
 {-# LANGUAGE DeriveGeneric #-}
@@ -12,11 +11,7 @@ module Codec.Xlsx.Types.Internal.SharedStringTable (
   , sstEmpty
   ) where
 
-#ifdef USE_MICROLENS
-import Lens.Micro
-#else
-import Control.Lens hiding ((<.>), element, views)
-#endif
+import Codec.Xlsx.LensCompat ((&), (%~))
 import Control.Monad
 import qualified Data.Map as Map
 import Data.Maybe (mapMaybe)
@@ -88,7 +83,7 @@ instance ToElement SharedStringTable where
 instance FromCursor SharedStringTable where
   fromCursor cur = do
     let
-      items = cur $/ element (n_ "si") >=> fromCursor
+      items = cur $/ element (addSmlNamespace "si") >=> fromCursor
     return (SharedStringTable (V.fromList items))
 
 {-------------------------------------------------------------------------------
