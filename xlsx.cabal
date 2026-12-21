@@ -85,6 +85,7 @@ Library
                    , Codec.Xlsx.Parser.Stream.SheetInfo
                    , Codec.Xlsx.Parser.Stream.SheetItem
                    , Codec.Xlsx.Writer.Internal.Stream
+                   , Codec.Xlsx.Writer.Internal.Types
 
   -- The only function it exports is also hidden by the upstream library: https://github.com/the-real-blackh/hexpat/blob/master/Text/XML/Expat/SAX.hs#L227
   -- We could expose it but then this function is in the xlsx API for a long time.

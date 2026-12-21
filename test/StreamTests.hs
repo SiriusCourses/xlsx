@@ -45,6 +45,8 @@ import TestXlsx
 import           Codec.Xlsx.Writer.Internal (cleanText)
 import qualified Codec.Xlsx.Writer.Stream as SW
 import qualified Codec.Xlsx.Writer.Internal.Stream as SW
+import           Codec.Xlsx.Writer.Internal.Types (CellWithIndexedValue (..),
+                                                   RowWithIndexedValues (..))
 import Control.Monad (void)
 import Control.Monad.State.Lazy
 import Test.Tasty.SmallCheck
@@ -92,6 +94,10 @@ tests =
         $ readWriteMultipleSheets multipleSheetsWorkbook
       -- , testCase "Write as stream, see if memory based implementation can read it" $ readWrite testXlsx
       -- TODO forall SheetItem write that can be read
+      ],
+
+      testGroup "Writer/workbook stream"
+      [ testCase "writeXlsxWorkbook: a workbook the memory based implementation can read" workbookStreamIsRead
       ],
 
       testGroup "Writer/worksheet xml"
@@ -219,6 +225,48 @@ multipleSheetsWorkbook = simpleWorkbook
     sheet3 = toWs [ ((RowIndex 1, ColumnIndex 1), cellValue ?~ CellText "text at A1 Sheet3" $ def)
                  , ((RowIndex 1, ColumnIndex 2), cellValue ?~ CellText "text at B1 Sheet3" $ def) ]
             & wsState .~ Hidden
+
+-- | A workbook written by 'SW.writeXlsxWorkbook' reads back with the memory
+--   based reader: sheets and their state, shared and inline strings, numbers,
+--   booleans, row heights, merges and data validations
+workbookStreamIsRead :: IO ()
+workbookStreamIsRead = do
+  bs <- runConduitRes $ SW.writeXlsxWorkbook (C.yieldMany items) .| C.foldC
+  xlsx <- either throwIO pure $ toXlsxEither (LB.fromStrict bs)
+  let sheet name = fromJust $ xlsx ^? ixSheet name
+      sheet1 = sheet "first"
+      sheet2 = sheet "second"
+  ["first", "second"] @==? map fst (xlsx ^. xlSheets)
+  M.fromList [ ((1, 1), textCell "shared text"), ((1, 2), valueCell (CellDouble 1.5))
+             , ((2, 1), textCell "inline text"), ((2, 2), valueCell (CellBool True)) ]
+    @==? (sheet1 ^. wsCells)
+  Just (Just (CustomHeight 20)) @==? (rowHeight <$> M.lookup 1 (sheet1 ^. wsRowPropertiesMap))
+  [mkRange (1, 1) (1, 2)] @==? (sheet1 ^. wsMerges)
+  validations @==? (sheet1 ^. wsDataValidations)
+  Visible @==? (sheet1 ^. wsState)
+  M.fromList [((1, 1), textCell "second sheet")] @==? (sheet2 ^. wsCells)
+  Hidden @==? (sheet2 ^. wsState)
+  where
+    items =
+      [ SW.WorkbookSheet "first" SW.defaultSettings
+      , SW.WorkbookRow (row 1 [(1, shared "shared text" 0), (2, inline (CellDouble 1.5))])
+                       (Just (CustomHeight 20))
+      , SW.WorkbookRow (row 2 [(1, inline (CellText "inline text")), (2, inline (CellBool True))])
+                       Nothing
+      , SW.WorkbookSheetEnd (SW.SheetFooter [mkRange (1, 1) (1, 2)] validations)
+      , SW.WorkbookSheet "second" (SW.defaultSettings & SW.wsSheetState .~ Hidden)
+      , SW.WorkbookRow (row 1 [(1, shared "second sheet" 1)]) Nothing
+      , SW.WorkbookSharedStrings (M.fromList [("shared text", 0), ("second sheet", 1)])
+                                 (renderStyleSheet minimalStyleSheet)
+      ]
+    validations = M.singleton (SqRef [singleCellRef (1, 3)])
+      (def & dvValidationType .~ ValidationTypeList (ListExpression ["yes", "no"]))
+    row :: Int -> [(Int, CellWithIndexedValue)] -> RowWithIndexedValues
+    row i cells = MkRowWithIndexedValues (RowIndex i) (IM.fromList cells)
+    shared t idx = CellWithIndexedValue (textCell t) (Just idx)
+    inline v = CellWithIndexedValue (valueCell v) Nothing
+    valueCell v = def & cellValue ?~ v
+    textCell = valueCell . CellText
 
 -- | The elements of the worksheet xml written by the stream writer
 --   follow the order of CT_Worksheet

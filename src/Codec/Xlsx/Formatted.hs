@@ -32,6 +32,11 @@ module Codec.Xlsx.Formatted
   , condfmtDxf
   , condfmtPriority
   , condfmtStopIfTrue
+
+  , FormattingState(..)
+  , stateFromStyleSheet
+  , formatCell
+  , updateStyleSheetFromState
   ) where
 
 import Codec.Xlsx.LensCompat
@@ -65,6 +70,7 @@ data FormattingState = FormattingState {
   , _formattingNumFmts :: Map Text   Int
   , _formattingMerges  :: [Range] -- ^ In reverse order
   }
+  deriving Show
 
 makeLenses ''FormattingState
 
